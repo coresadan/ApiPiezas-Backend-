@@ -137,23 +137,51 @@ public partial class Program
         {
             string ruta = Path.Combine(carpetaRaiz, nombreLista);
             if (!File.Exists(ruta)) return Results.NotFound("Lista no encontrada.");
+
             string contenido = File.ReadAllText(ruta);
-            var piezas = JsonSerializer.Deserialize<List<CaracteristicasDePiezas>>(contenido,
-                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-            return Results.Ok(piezas.Select(p => new { p.Nombre, p.Color, p.Largo, p.Ancho, Estado = "Importado" }));
-        });
+            List<CaracteristicasDePiezas> piezas = new();
 
-        app.MapGet("/Piezas/{color}/{largo}/{ancho}", (string color, int largo, int ancho) =>
-        {
-            var pieza = new CaracteristicasDePiezas()
+            try
             {
-                Nombre = "Pieza 1",
-                Color = color,
-                Largo = largo,
-                Ancho = ancho
-            };
+                // 1. LECTURA INTELIGENTE
+                if (contenido.Trim().StartsWith("["))
+                {
+                    piezas = JsonSerializer.Deserialize<List<CaracteristicasDePiezas>>(contenido,
+                             new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new();
+                }
+                else
+                {
+                    var lineas = contenido.Split(new[] { "\n", "\r" }, StringSplitOptions.RemoveEmptyEntries);
+                    foreach (var linea in lineas)
+                    {
+                        var d = linea.Split(';');
+                        if (d.Length >= 4)
+                        {
+                            piezas.Add(new CaracteristicasDePiezas
+                            {
+                                Nombre = d[0],
+                                Color = d[1],
+                                Largo = decimal.TryParse(d[2], out var l) ? l : 0m,
+                                Ancho = decimal.TryParse(d[3], out var a) ? a : 0m
+                            });
+                        }
+                    }
+                }
 
-            return Results.Ok(pieza);
+                // 2. ASIGNACIÓN DE IDs ÚNICOS
+                // Esto es lo que soluciona el error de tus capturas de pantalla
+                for (int i = 0; i < piezas.Count; i++)
+                {
+                    piezas[i].Id = i + 1;
+                }
+
+                return Results.Ok(piezas);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Error al procesar la lista");
+                return Results.Problem("Error en el formato del archivo.");
+            }
         });
 
 
