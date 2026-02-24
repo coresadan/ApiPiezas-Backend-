@@ -1,17 +1,26 @@
 ﻿using ApiPiezas;
 using Serilog;
 using System.Text.Json;
+using Telegram.Bot;
+using Telegram.Bot.Types;
 
 public partial class Program
 {
-    // Usamos un HashSet de strings para guardar las "huellas" de las piezas en uso
+    // --- VARIABLES GLOBALES PARA EL BOT Y LA API ---
     private static HashSet<string> HuellasBloqueadas = new HashSet<string>();
+    public static string UsuarioSeleccionadoOficina = "Nadie seleccionado";
+
+    // Estas son las que te faltaban definir:
+    public static string OperarioActual = "Nadie logueado";
+    public static int PiezasTerminadasHoy = 0;
+    public static int PiezasRechazadasHoy = 0;
 
     public static void Main(string[] args)
     {
         var builder = WebApplication.CreateBuilder(args);
+        builder.WebHost.UseUrls("http://localhost:5106");
 
-        // --- Configuración de Logs (Telegram, Consola, Archivo) ---
+        // --- Configuración de Logs ---
         Log.Logger = new LoggerConfiguration()
              .MinimumLevel.Information()
              .Enrich.WithProperty("NombrePrograma", "🌐 API-SANTOS-DB")
@@ -30,6 +39,7 @@ public partial class Program
 
         builder.Services.AddControllers();
         builder.Services.AddOpenApi();
+        builder.Services.AddCors(options => options.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
         var app = builder.Build();
 
         string carpetaRaiz = @"C:\pruebas";
@@ -41,7 +51,7 @@ public partial class Program
         app.MapOpenApi();
         app.MapControllers();
 
-        // --- 1. USUARIOS (ComboBox) ---
+        // --- 1. USUARIOS ---
         app.MapGet("/Usuarios", async () =>
         {
             try
@@ -55,18 +65,16 @@ public partial class Program
             catch (Exception ex) { return Results.Problem(ex.Message); }
         });
 
-        // --- 2. PIEZAS (Con lógica de bloqueo por Huella Digital) ---
+        // --- 2. PIEZAS ---
         app.MapGet("/DimePiezasLista/{nombreLista}", (string nombreLista) =>
         {
             try
             {
                 string ruta = Path.Combine(carpetaRaiz, nombreLista);
                 if (!File.Exists(ruta)) return Results.NotFound("Lista no encontrada.");
-
                 string contenido = File.ReadAllText(ruta);
                 List<CaracteristicasDePiezas> piezas = new();
 
-                // Lectura inteligente (CSV / JSON)
                 if (contenido.Trim().StartsWith("["))
                 {
                     piezas = JsonSerializer.Deserialize<List<CaracteristicasDePiezas>>(contenido,
@@ -91,66 +99,117 @@ public partial class Program
                     }
                 }
 
-                // Generamos la respuesta inyectando el estado de bloqueo
-                var respuesta = piezas.Select((p, index) => {
-                    // Creamos el ID visual (index+1) y la Huella única
+                var respuesta = piezas.Select((p, index) =>
+                {
                     p.Id = index + 1;
                     string huella = $"{p.Nombre}-{p.Color}-{p.Largo}";
-
-                    return new
-                    {
-                        p.Id,
-                        p.Nombre,
-                        p.Color,
-                        p.Largo,
-                        p.Ancho,
-                        // Si la huella está en el HashSet, la oficina sabrá que no puede tocarla
-                        EstaBloqueada = HuellasBloqueadas.Contains(huella)
-                    };
+                    return new { p.Id, p.Nombre, p.Color, p.Largo, p.Ancho, EstaBloqueada = HuellasBloqueadas.Contains(huella) };
                 });
-
                 return Results.Ok(respuesta);
             }
-            catch (Exception ex) { return Results.Problem("Error en formato."); }
+            catch (Exception) { return Results.Problem("Error en formato."); }
         });
 
-        // --- 3. GESTIÓN DE BLOQUEOS (Llamados por el trabajador) ---
-        // Ahora bloqueamos por los datos de la pieza, no por un ID inventado
-        app.MapPost("/Piezas/Bloquear", (CaracteristicasDePiezas p) => {
+        // --- 3. BLOQUEOS Y CONTADORES (Aquí actualizamos los datos para el Bot) ---
+        app.MapPost("/Piezas/Bloquear", (CaracteristicasDePiezas p) =>
+        {
             string huella = $"{p.Nombre}-{p.Color}-{p.Largo}";
             HuellasBloqueadas.Add(huella);
+            // Actualizamos la pieza en curso para el bot
             Log.Information($"🔒 Pieza bloqueada: {p.Nombre} ({p.Color})");
             return Results.Ok();
         });
 
-        app.MapPost("/Piezas/Desbloquear", (CaracteristicasDePiezas p) => {
+        app.MapPost("/Piezas/Desbloquear", (CaracteristicasDePiezas p) =>
+        {
             string huella = $"{p.Nombre}-{p.Color}-{p.Largo}";
-            HuellasBloqueadas.Remove(huella);
-            Log.Information($"🔓 Pieza liberada: {p.Nombre}");
+            if (HuellasBloqueadas.Contains(huella))
+            {
+                HuellasBloqueadas.Remove(huella);
+                PiezasTerminadasHoy++; // <--- ¡CADA VEZ QUE SE DESBLOQUEA, SUMAMOS UNA PIEZA!
+                Log.Information($"✅ Pieza terminada y liberada: {p.Nombre}. Total hoy: {PiezasTerminadasHoy}");
+            }
             return Results.Ok();
         });
 
-        // --- 4. OTROS ENDPOINTS ---
-        app.MapGet("/DimeListas/", () => {
+        app.MapPost("/turnos/iniciar", (Usuario user) =>
+        {
+            OperarioActual = user.Nombre; // <--- EL BOT YA SABE QUIÉN ES
+            GestionTurnos.RegistrarInicio(user.Pin, user.Nombre);
+            return Results.Ok();
+        });
+
+        app.MapPost("/turnos/finalizar", (Usuario user) =>
+        {
+            OperarioActual = "Nadie logueado"; // <--- EL BOT LIMPIA EL NOMBRE
+            GestionTurnos.RegistrarFin(user.Pin, user.Nombre);
+            return Results.Ok();
+        });
+
+        // --- OTROS ENDPOINTS ---
+        app.MapGet("/DimeListas/", () =>
+        {
             var carpeta = new DirectoryInfo(carpetaRaiz);
             return Results.Ok(carpeta.GetFiles().Select(f => f.Name));
         });
 
-        app.MapPost("/usuarios/guardar", async (List<Usuario> lista) => {
+        app.MapPost("/usuarios/guardar", async (List<Usuario> lista) =>
+        {
             string json = JsonSerializer.Serialize(lista, new JsonSerializerOptions { WriteIndented = true });
             await File.WriteAllTextAsync(rutaUsuariosJson, json);
             return Results.Ok();
         });
 
-        app.MapPost("/turnos/iniciar", (Usuario user) => {
-            GestionTurnos.RegistrarInicio(user.Pin, user.Nombre);
+        app.MapPost("/oficina/seleccionar", (Usuario user) =>
+        {
+            UsuarioSeleccionadoOficina = user.Nombre;
+            Log.Information($"🖥️ Oficina: Usuario seleccionado -> {user.Nombre}");
             return Results.Ok();
         });
 
-        app.MapPost("/turnos/finalizar", (Usuario user) => {
-            GestionTurnos.RegistrarFin(user.Pin, user.Nombre);
+        app.MapPost("/Produccion/Sincronizar", (List<CaracteristicasDePiezas> lista) =>
+        {
+            // Filtramos la lista según tus propiedades
+            PiezasTerminadasHoy = lista.Count(p => p.EstaTerminada);
+
+            // Contamos las que faltan (que es lo que tú querías controlar)
+            PiezasRechazadasHoy = lista.Count(p => p.Datos != null && p.Datos.Falta);
+
             return Results.Ok();
         });
+
+
+        // --- MOTOR TELEGRAM INTERACTIVO (Versión 22.x) ---
+        var token = "8572448307:AAEpWviIJ0qqd1YPBXysRjl2SpsXmUprVIw";
+        var botClient = new TelegramBotClient(token);
+        var comandos = new TelegramComandos(token);
+
+        botClient.StartReceiving(
+            updateHandler: async (client, update, tokenCancel) =>
+            {
+                // Verificamos que sea un mensaje de texto
+                if (update.Message?.Text is not { } messageText) return;
+
+                // 🔒 SEGURIDAD: Solo responde a tu ChatId
+                if (update.Message.Chat.Id != 5688537233) return;
+
+                // Generamos la respuesta con tu clase TelegramComando
+                var respuesta = comandos.ResponderComando(messageText, OperarioActual, PiezasTerminadasHoy, PiezasRechazadasHoy);
+
+                // FUNCIÓN MODERNA: En la v22 se usa SendMessage
+                await client.SendMessage(
+                    chatId: update.Message.Chat.Id,
+                    text: respuesta,
+                    parseMode: Telegram.Bot.Types.Enums.ParseMode.Html,
+                    cancellationToken: tokenCancel // Es buena práctica pasar el token de cancelación
+                );
+            },
+            errorHandler: async (client, ex, tokenCancel) =>
+            {
+                Log.Error($"❌ Error en receptor Telegram: {ex.Message}");
+            }
+        );
+        // --- FIN MOTOR TELEGRAM ---
 
         try { app.Run(); }
         finally { Log.CloseAndFlush(); }
