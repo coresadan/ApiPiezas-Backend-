@@ -1,18 +1,17 @@
 ﻿using ApiPiezas;
 using Serilog;
-using Serilog.Events;
-using Serilog.Sinks.Telegram.Alternative;
-using System.Linq.Expressions;
-using System.Text;
 using System.Text.Json;
 
 public partial class Program
 {
+    // Usamos un HashSet de strings para guardar las "huellas" de las piezas en uso
+    private static HashSet<string> HuellasBloqueadas = new HashSet<string>();
+
     public static void Main(string[] args)
     {
         var builder = WebApplication.CreateBuilder(args);
 
-
+        // --- Configuración de Logs (Telegram, Consola, Archivo) ---
         Log.Logger = new LoggerConfiguration()
              .MinimumLevel.Information()
              .Enrich.WithProperty("NombrePrograma", "🌐 API-SANTOS-DB")
@@ -23,7 +22,7 @@ public partial class Program
                  outputTemplate: "{NombrePrograma} | {Level:u3} | 📝 {Message:lj}{NewLine}{Exception}"
              ))
              .WriteTo.Async(wt => wt.File(
-                 path: "C:\\pruebas\\log\\log.log",
+                 path: @"C:\pruebas\log\log.log",
                  rollingInterval: RollingInterval.Day,
                  outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss} [{Level:u3}] {Message:lj}{NewLine}{Exception}"
              ))
@@ -31,119 +30,43 @@ public partial class Program
 
         builder.Services.AddControllers();
         builder.Services.AddOpenApi();
-
         var app = builder.Build();
-
 
         string carpetaRaiz = @"C:\pruebas";
         string carpetaUsuarios = Path.Combine(carpetaRaiz, "Usuarios");
         string rutaUsuariosJson = Path.Combine(carpetaUsuarios, "usuarios.json");
-        string nombreArchivo = $"sesion{DateTime.Now:yyyyMMdd}.log";
 
         if (!Directory.Exists(carpetaUsuarios)) Directory.CreateDirectory(carpetaUsuarios);
 
-        // Configure the HTTP request pipeline.
-
         app.MapOpenApi();
-
-        app.UseAuthorization();
-
         app.MapControllers();
 
-
-
-
+        // --- 1. USUARIOS (ComboBox) ---
         app.MapGet("/Usuarios", async () =>
         {
             try
             {
-                if (!File.Exists(rutaUsuariosJson)) return Results.NotFound("No hay archivo de usuarios.");
+                if (!File.Exists(rutaUsuariosJson)) return Results.NotFound("No hay usuarios.");
                 string contenido = await File.ReadAllTextAsync(rutaUsuariosJson);
                 var usuarios = JsonSerializer.Deserialize<List<Usuario>>(contenido,
                     new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                 return Results.Ok(usuarios);
             }
-            catch (Exception ex)
-            {
-                return Results.Problem($"Error al leer: {ex.Message}");
-            }
+            catch (Exception ex) { return Results.Problem(ex.Message); }
         });
 
-
-        app.MapGet("/Hola", () => "Prueba");
-
-        app.MapGet("/Piezas", () =>
-        {
-            var pieza = new CaracteristicasDePiezas()
-            {
-                Nombre = "Pieza 1",
-                Color = "Rojo",
-                Largo = 1000,
-                Ancho = 600
-            };
-
-            return Results.Ok(pieza);
-        });
-
-        app.MapGet("/Piezas/", () =>
-        {
-
-            List<CaracteristicasDePiezas> listadoPiezas = new List<CaracteristicasDePiezas>();
-
-            listadoPiezas.Add(new CaracteristicasDePiezas()
-            {
-                Nombre = "Pieza 1",
-                Color = "Rojo",
-                Largo = 1000,
-                Ancho = 600
-            });
-
-            listadoPiezas.Add(new CaracteristicasDePiezas()
-            {
-                Nombre = "Pieza 2",
-                Color = "Rojo",
-                Largo = 2000,
-                Ancho = 600
-            });
-
-            listadoPiezas.Add(new CaracteristicasDePiezas()
-            {
-                Nombre = "Pieza 1",
-                Color = "Rojo",
-                Largo = 1000,
-                Ancho = 600
-            });
-
-            ;
-            return Results.Ok(listadoPiezas);
-        });
-
-
-        app.MapGet("/DimeListas/", () =>
-        {
-            var carpeta = new DirectoryInfo(carpetaRaiz);
-            List<string> Ficheros = new List<string>();
-
-            foreach (var i in carpeta.GetFiles())
-            {
-                Ficheros.Add(i.Name);
-            }
-            return Results.Ok(Ficheros);
-
-
-        });
-
+        // --- 2. PIEZAS (Con lógica de bloqueo por Huella Digital) ---
         app.MapGet("/DimePiezasLista/{nombreLista}", (string nombreLista) =>
         {
-            string ruta = Path.Combine(carpetaRaiz, nombreLista);
-            if (!File.Exists(ruta)) return Results.NotFound("Lista no encontrada.");
-
-            string contenido = File.ReadAllText(ruta);
-            List<CaracteristicasDePiezas> piezas = new();
-
             try
             {
-                // 1. LECTURA INTELIGENTE
+                string ruta = Path.Combine(carpetaRaiz, nombreLista);
+                if (!File.Exists(ruta)) return Results.NotFound("Lista no encontrada.");
+
+                string contenido = File.ReadAllText(ruta);
+                List<CaracteristicasDePiezas> piezas = new();
+
+                // Lectura inteligente (CSV / JSON)
                 if (contenido.Trim().StartsWith("["))
                 {
                     piezas = JsonSerializer.Deserialize<List<CaracteristicasDePiezas>>(contenido,
@@ -168,67 +91,68 @@ public partial class Program
                     }
                 }
 
-                // 2. ASIGNACIÓN DE IDs ÚNICOS
-                // Esto es lo que soluciona el error de tus capturas de pantalla
-                for (int i = 0; i < piezas.Count; i++)
-                {
-                    piezas[i].Id = i + 1;
-                }
+                // Generamos la respuesta inyectando el estado de bloqueo
+                var respuesta = piezas.Select((p, index) => {
+                    // Creamos el ID visual (index+1) y la Huella única
+                    p.Id = index + 1;
+                    string huella = $"{p.Nombre}-{p.Color}-{p.Largo}";
 
-                return Results.Ok(piezas);
+                    return new
+                    {
+                        p.Id,
+                        p.Nombre,
+                        p.Color,
+                        p.Largo,
+                        p.Ancho,
+                        // Si la huella está en el HashSet, la oficina sabrá que no puede tocarla
+                        EstaBloqueada = HuellasBloqueadas.Contains(huella)
+                    };
+                });
+
+                return Results.Ok(respuesta);
             }
-            catch (Exception ex)
-            {
-                Log.Error(ex, "Error al procesar la lista");
-                return Results.Problem("Error en el formato del archivo.");
-            }
+            catch (Exception ex) { return Results.Problem("Error en formato."); }
         });
 
-
-        app.MapPost("/usuarios/guardar", (List<Usuario> listaActualizada) => {
-            try
-            {
-                string json = JsonSerializer.Serialize(listaActualizada, new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(rutaUsuariosJson, json);
-
-                Log.Information("✅ Base de datos de usuarios actualizada desde el Administrador.");
-                return Results.Ok("Usuarios guardados en el servidor");
-            }
-            catch (Exception ex)
-            {
-                Log.Error(ex, "💥 Error al intentar guardar usuarios en el servidor");
-                return Results.Problem("Error al guardar en el disco del servidor");
-            }
+        // --- 3. GESTIÓN DE BLOQUEOS (Llamados por el trabajador) ---
+        // Ahora bloqueamos por los datos de la pieza, no por un ID inventado
+        app.MapPost("/Piezas/Bloquear", (CaracteristicasDePiezas p) => {
+            string huella = $"{p.Nombre}-{p.Color}-{p.Largo}";
+            HuellasBloqueadas.Add(huella);
+            Log.Information($"🔒 Pieza bloqueada: {p.Nombre} ({p.Color})");
+            return Results.Ok();
         });
 
-        app.MapPost("/turnos/iniciar", (Usuario user) =>
-        {
+        app.MapPost("/Piezas/Desbloquear", (CaracteristicasDePiezas p) => {
+            string huella = $"{p.Nombre}-{p.Color}-{p.Largo}";
+            HuellasBloqueadas.Remove(huella);
+            Log.Information($"🔓 Pieza liberada: {p.Nombre}");
+            return Results.Ok();
+        });
+
+        // --- 4. OTROS ENDPOINTS ---
+        app.MapGet("/DimeListas/", () => {
+            var carpeta = new DirectoryInfo(carpetaRaiz);
+            return Results.Ok(carpeta.GetFiles().Select(f => f.Name));
+        });
+
+        app.MapPost("/usuarios/guardar", async (List<Usuario> lista) => {
+            string json = JsonSerializer.Serialize(lista, new JsonSerializerOptions { WriteIndented = true });
+            await File.WriteAllTextAsync(rutaUsuariosJson, json);
+            return Results.Ok();
+        });
+
+        app.MapPost("/turnos/iniciar", (Usuario user) => {
             GestionTurnos.RegistrarInicio(user.Pin, user.Nombre);
-            return Results.Ok($"Turno iniciado para {user.Nombre}");
+            return Results.Ok();
         });
 
-        app.MapPost("/turnos/finalizar", (Usuario user) =>
-        {
+        app.MapPost("/turnos/finalizar", (Usuario user) => {
             GestionTurnos.RegistrarFin(user.Pin, user.Nombre);
-            return Results.Ok($"Turno finalizado para {user.Nombre}");
+            return Results.Ok();
         });
 
-        try
-        {
-            Log.Information("🚀 Servidor en línea. Listo para compartir piezas y usuarios desde la base de datos.");
-            app.Run();
-        }
-
-        catch (Exception ex)
-        {
-            Log.Error(ex, "💥 El servidor se ha detenido por un error inesperado.");
-        }
-
-        finally
-        {
-            Log.Warning("🔌 Desconectando servidor... Vaciando colas de logs.");
-            Log.CloseAndFlush(); // Esto asegura que Serilog envíe los últimos mensajes antes de cerrarse
-        }
-
-}
+        try { app.Run(); }
+        finally { Log.CloseAndFlush(); }
+    }
 }
