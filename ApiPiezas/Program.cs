@@ -3,6 +3,8 @@ using Serilog;
 using System.Text.Json;
 using Telegram.Bot;
 using Telegram.Bot.Types;
+using Microsoft.EntityFrameworkCore;
+using ApiPiezas.Data;
 
 public partial class Program
 {
@@ -132,13 +134,6 @@ public partial class Program
             return Results.Ok();
         });
 
-        app.MapPost("/turnos/iniciar", (Usuario user) =>
-        {
-            OperarioActual = user.Nombre; // <--- EL BOT YA SABE QUIÉN ES
-            GestionTurnos.RegistrarInicio(user.Pin, user.Nombre);
-            return Results.Ok();
-        });
-
         app.MapPost("/turnos/finalizar", (Usuario user) =>
         {
             OperarioActual = "Nadie logueado"; // <--- EL BOT LIMPIA EL NOMBRE
@@ -169,15 +164,82 @@ public partial class Program
 
         app.MapPost("/Produccion/Sincronizar", (List<CaracteristicasDePiezas> lista) =>
         {
-            // Filtramos la lista según tus propiedades
+            HuellasBloqueadas.Clear();
+
             PiezasTerminadasHoy = lista.Count(p => p.EstaTerminada);
 
-            // Contamos las que faltan (que es lo que tú querías controlar)
             PiezasRechazadasHoy = lista.Count(p => p.Datos != null && p.Datos.Falta);
+
+            Log.Information($"🔄 Sincronización completa: {lista.Count} piezas recibidas.");
 
             return Results.Ok();
         });
 
+        app.MapPost("/turnos/iniciar", async (ApiPiezas.Usuario user) =>
+        {
+            Log.Information($"📩 Recibida petición de login para: {user.Nombre} (PIN: {user.Pin})");
+
+            try
+            {
+                using var db = new AppDbContext();
+
+                var usuarioExistente = await db.Usuarios
+                    .AsQueryable()
+                    .FirstOrDefaultAsync(u => u.Pin == user.Pin);
+
+                if (usuarioExistente == null)
+                {
+                    db.Usuarios.Add(user);
+                    await db.SaveChangesAsync();
+                    Log.Information($"✨ NUEVO USUARIO REGISTRADO EN DB: {user.Nombre}");
+                }
+                else
+                {
+                    user.Nombre = usuarioExistente.Nombre;
+                    Log.Information($"👤 Usuario reconocido: {user.Nombre}");
+                }
+
+                OperarioActual = user.Nombre;
+                GestionTurnos.RegistrarInicio(user.Pin, user.Nombre);
+
+                return Results.Ok(new { mensaje = "Login OK", usuario = user.Nombre });
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"❌ Error procesando el inicio de turno: {ex.Message}");
+                return Results.Problem("Error interno en la base de datos.");
+            }
+        });
+
+        // --- ENDPOINT PARA ACTUALIZAR ESTADOS DESDE PROGRAMAS EXTERNOS ---
+        app.MapPost("/Produccion/ActualizarEstado", async (int id, string nuevoEstado) =>
+        {
+            try
+            {
+                using var db = new ApiPiezas.Data.AppDbContext();
+
+                // Buscamos la pieza por ID
+                var pieza = await db.RegistroDePiezas.FindAsync(id);
+
+                if (pieza == null)
+                    return Results.NotFound(new { error = $"Pieza {id} no encontrada" });
+
+                // Actualizamos el campo estado
+                pieza.Estado = nuevoEstado;
+
+                // Guardamos cambios en el archivo .s3db
+                await db.SaveChangesAsync();
+
+                Log.Information($"💾 [DB UPDATE] Pieza {id} -> {nuevoEstado}");
+
+                return Results.Ok(new { status = "success", id, nuevoEstado });
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"❌ Error al actualizar DB: {ex.Message}");
+                return Results.Problem("Error interno al acceder a la base de datos.");
+            }
+        });
 
         // --- MOTOR TELEGRAM INTERACTIVO (Versión 22.x) ---
         var token = "8572448307:AAEpWviIJ0qqd1YPBXysRjl2SpsXmUprVIw";
