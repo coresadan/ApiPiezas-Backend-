@@ -134,27 +134,6 @@ public partial class Program
             return Results.Ok();
         });
 
-        app.MapPost("/turnos/finalizar", (Usuario user) =>
-        {
-            OperarioActual = "Nadie logueado"; // <--- EL BOT LIMPIA EL NOMBRE
-            GestionTurnos.RegistrarFin(user.Pin, user.Nombre);
-            return Results.Ok();
-        });
-
-        // --- OTROS ENDPOINTS ---
-        app.MapGet("/DimeListas/", () =>
-        {
-            var carpeta = new DirectoryInfo(carpetaRaiz);
-            return Results.Ok(carpeta.GetFiles().Select(f => f.Name));
-        });
-
-        app.MapPost("/usuarios/guardar", async (List<Usuario> lista) =>
-        {
-            string json = JsonSerializer.Serialize(lista, new JsonSerializerOptions { WriteIndented = true });
-            await File.WriteAllTextAsync(rutaUsuariosJson, json);
-            return Results.Ok();
-        });
-
         app.MapPost("/oficina/seleccionar", (Usuario user) =>
         {
             UsuarioSeleccionadoOficina = user.Nombre;
@@ -184,25 +163,47 @@ public partial class Program
                 using var db = new AppDbContext();
 
                 var usuarioExistente = await db.Usuarios
-                    .AsQueryable()
                     .FirstOrDefaultAsync(u => u.Pin == user.Pin);
+
+                int idReal;
+                string nombreReal;
 
                 if (usuarioExistente == null)
                 {
                     db.Usuarios.Add(user);
                     await db.SaveChangesAsync();
-                    Log.Information($"✨ NUEVO USUARIO REGISTRADO EN DB: {user.Nombre}");
+                    idReal = user.Id;
+                    nombreReal = user.Nombre;
+                    Log.Information($"✨ NUEVO USUARIO REGISTRADO: {nombreReal} (ID: {idReal})");
                 }
                 else
                 {
-                    user.Nombre = usuarioExistente.Nombre;
-                    Log.Information($"👤 Usuario reconocido: {user.Nombre}");
+                    idReal = usuarioExistente.Id;
+                    nombreReal = usuarioExistente.Nombre;
+                    Log.Information($"👤 Usuario reconocido: {nombreReal} (ID: {idReal})");
                 }
 
-                OperarioActual = user.Nombre;
-                GestionTurnos.RegistrarInicio(user.Pin, user.Nombre);
+                var nuevaSesion = new SesionTrabajo
+                {
+                    TrabajadorId = idReal,
+                    NombreTrabajador = nombreReal,
+                    InicioSesion = DateTime.Now
+                };
 
-                return Results.Ok(new { mensaje = "Login OK", usuario = user.Nombre });
+                db.SesionesDeTrabajo.Add(nuevaSesion);
+                await db.SaveChangesAsync();
+
+                // -----------------------------------------------------------------------
+
+                OperarioActual = nombreReal;
+                GestionTurnos.RegistrarInicio(user.Pin, nombreReal);
+
+                return Results.Ok(new
+                {
+                    mensaje = "Login OK",
+                    usuario = nombreReal,
+                    usuarioId = idReal
+                });
             }
             catch (Exception ex)
             {
@@ -211,36 +212,108 @@ public partial class Program
             }
         });
 
-        // --- ENDPOINT PARA ACTUALIZAR ESTADOS DESDE PROGRAMAS EXTERNOS ---
-        app.MapPost("/Produccion/ActualizarEstado", async (int id, string nuevoEstado) =>
+        // --- ENDPOINT PARA ACTUALIZAR ESTADOS ---
+        app.MapPost("/Produccion/ActualizarEstado", async (int id, string nuevoEstado, int? usuarioId) =>
         {
             try
             {
                 using var db = new ApiPiezas.Data.AppDbContext();
-
-                // Buscamos la pieza por ID
                 var pieza = await db.RegistroDePiezas.FindAsync(id);
 
-                if (pieza == null)
-                    return Results.NotFound(new { error = $"Pieza {id} no encontrada" });
+                if (pieza == null) return Results.NotFound(new { error = $"Pieza {id} no encontrada" });
 
-                // Actualizamos el campo estado
                 pieza.Estado = nuevoEstado;
-
-                // Guardamos cambios en el archivo .s3db
                 await db.SaveChangesAsync();
 
                 Log.Information($"💾 [DB UPDATE] Pieza {id} -> {nuevoEstado}");
+
+                if (usuarioId.HasValue)
+                {
+                    DatabaseService.GuardarHistoricoDinamico(id, usuarioId.Value, nuevoEstado); 
+                    Log.Information($"🕵️‍♂️ [HISTÓRICO] Registro creado para pieza {id}");
+                }
 
                 return Results.Ok(new { status = "success", id, nuevoEstado });
             }
             catch (Exception ex)
             {
-                Log.Error($"❌ Error al actualizar DB: {ex.Message}");
-                return Results.Problem("Error interno al acceder a la base de datos.");
+                Log.Error($"❌ Error: {ex.Message}");
+                return Results.Problem("Error interno.");
             }
         });
 
+        // --- Endpoint para saber qué lista estaba abierta ---
+        app.MapGet("/DimePiezasLista/{nombreLista}", async (string nombreLista) =>
+        {
+            try
+            {
+                string ruta = Path.Combine(carpetaRaiz, nombreLista);
+                if (!File.Exists(ruta)) return Results.NotFound("Lista no encontrada.");
+
+                // 📝 MEMORIA: Guardamos que esta es la última lista abierta
+                await File.WriteAllTextAsync(Path.Combine(carpetaRaiz, "ultima_sesion.txt"), nombreLista);
+
+                List<CaracteristicasDePiezas> piezas = new();
+
+                string contenido = await File.ReadAllTextAsync(ruta);
+
+                if (contenido.Trim().StartsWith("["))
+                {
+                    piezas = JsonSerializer.Deserialize<List<CaracteristicasDePiezas>>(contenido,
+                        new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new();
+                }
+                else
+                {
+                    var lineas = contenido.Split(new[] { "\n", "\r" }, StringSplitOptions.RemoveEmptyEntries);
+                    foreach (var linea in lineas)
+                    {
+                        var d = linea.Split(';');
+                        if (d.Length >= 4)
+                        {
+                            piezas.Add(new CaracteristicasDePiezas
+                            {
+                                Nombre = d[0],
+                                Color = d[1],
+                                Largo = decimal.TryParse(d[2], out var l) ? l : 0m,
+                                Ancho = decimal.TryParse(d[3], out var a) ? a : 0m,
+                                Estado = EstadosPieza.Pendiente
+                            });
+                        }
+                    }
+                }
+                return Results.Ok(piezas);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Error al leer lista: {ex.Message}");
+                return Results.Problem("Error en formato o lectura.");
+            }
+        });
+
+        app.MapPost("/turnos/finalizar", async (ApiPiezas.Usuario user) =>
+        {
+            using var db = new AppDbContext();
+
+            Log.Information($"BT Intentando cerrar sesión para: {user.Nombre} (ID: {user.Id})");
+
+            var sesionAbierta = await db.SesionesDeTrabajo
+                .Where(s => s.TrabajadorId == user.Id && s.FinSesion == null)
+                .OrderByDescending(s => s.InicioSesion)
+                .FirstOrDefaultAsync();
+
+            if (sesionAbierta != null)
+            {
+                sesionAbierta.FinSesion = DateTime.Now;
+                await db.SaveChangesAsync();
+                Log.Information($"🚪 SESIÓN CERRADA: {user.Nombre} a las {sesionAbierta.FinSesion}");
+                return Results.Ok(new { mensaje = "Sesión cerrada correctamente" });
+            }
+            else
+            {
+                Log.Warning($"⚠️ No se encontró sesión abierta para ID: {user.Id}");
+                return Results.NotFound("No hay sesión abierta.");
+            }
+        });
         // --- MOTOR TELEGRAM INTERACTIVO (Versión 22.x) ---
         var token = "8572448307:AAEpWviIJ0qqd1YPBXysRjl2SpsXmUprVIw";
         var botClient = new TelegramBotClient(token);

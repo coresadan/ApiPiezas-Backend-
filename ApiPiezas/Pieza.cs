@@ -24,6 +24,8 @@ namespace ApiPiezas
         // Esta es la columna que manda en la DB
         public string Estado { get; set; }
 
+        public bool Piezaurgente { get; set; }
+
         // Propiedades para lógica interna y Telegram
         [NotMapped]
         public bool EstaTerminada { get; set; }
