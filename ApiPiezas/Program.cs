@@ -225,19 +225,29 @@ public partial class Program
                 pieza.Estado = nuevoEstado;
                 await db.SaveChangesAsync();
 
-                Log.Information($"💾 [DB UPDATE] Pieza {id} -> {nuevoEstado}");
+                // 🚀 LÓGICA DE CONTADORES EN TIEMPO REAL
+                if (nuevoEstado.ToUpper().Contains("TERMINADO") || nuevoEstado.ToUpper().Contains("ACABADA"))
+                {
+                    PiezasTerminadasHoy++;
+                    Log.Information($"✅ PIEZA FINALIZADA: {id}. Total hoy: {PiezasTerminadasHoy}");
+                }
+                else if (nuevoEstado.ToUpper().Contains("FALTA") || nuevoEstado.ToUpper().Contains("RECHAZO"))
+                {
+                    PiezasRechazadasHoy++;
+                    Log.Warning($"⚠️ INCIDENCIA REGISTRADA: Pieza {id}. Total hoy: {PiezasRechazadasHoy}");
+                }
 
                 if (usuarioId.HasValue)
                 {
-                    DatabaseService.GuardarHistoricoDinamico(id, usuarioId.Value, nuevoEstado); 
-                    Log.Information($"🕵️‍♂️ [HISTÓRICO] Registro creado para pieza {id}");
+                    DatabaseService.GuardarHistoricoDinamico(id, usuarioId.Value, nuevoEstado);
+                    Log.Information($"🕵️‍♂️ [HISTÓRICO] Registro creado para pieza {id} por usuario {usuarioId}");
                 }
 
                 return Results.Ok(new { status = "success", id, nuevoEstado });
             }
             catch (Exception ex)
             {
-                Log.Error($"❌ Error: {ex.Message}");
+                Log.Error($"❌ Error en ActualizarEstado: {ex.Message}");
                 return Results.Problem("Error interno.");
             }
         });
