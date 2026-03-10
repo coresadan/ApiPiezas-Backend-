@@ -11,6 +11,7 @@ public partial class Program
     // --- VARIABLES GLOBALES PARA EL BOT Y LA API ---
     private static HashSet<string> HuellasBloqueadas = new HashSet<string>();
     public static string UsuarioSeleccionadoOficina = "Nadie seleccionado";
+    public static readonly HttpClient clientWeb = new HttpClient();
 
     // Estas son las que te faltaban definir:
     public static string OperarioActual = "Nadie logueado";
@@ -154,6 +155,7 @@ public partial class Program
             return Results.Ok();
         });
 
+        // Inicios de sesión //
         app.MapPost("/turnos/iniciar", async (ApiPiezas.Usuario user) =>
         {
             Log.Information($"📩 Recibida petición de login para: {user.Nombre} (PIN: {user.Pin})");
@@ -193,7 +195,20 @@ public partial class Program
                 db.SesionesDeTrabajo.Add(nuevaSesion);
                 await db.SaveChangesAsync();
 
-                // -----------------------------------------------------------------------
+                // 🚀 --- WEBHOOK: AVISAR A BLAZOR DEL NUEVO OPERARIO ---
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        // Puerto 5194 de tu web Blazor
+                        await clientWeb.PostAsync("http://localhost:5194/api/notificar-cambio", null);
+                        Log.Information($"📢 Webhook: Panel de sesiones actualizado para {nombreReal}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"No se pudo avisar a la web del inicio de sesión: {ex.Message}");
+                    }
+                });
 
                 OperarioActual = nombreReal;
                 GestionTurnos.RegistrarInicio(user.Pin, nombreReal);
@@ -242,6 +257,19 @@ public partial class Program
                     DatabaseService.GuardarHistoricoDinamico(id, usuarioId.Value, nuevoEstado);
                     Log.Information($"🕵️‍♂️ [HISTÓRICO] Registro creado para pieza {id} por usuario {usuarioId}");
                 }
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        // Usamos el puerto 5194 que es donde está escuchando tu Blazor
+                        await clientWeb.PostAsync("http://localhost:5194/api/notificar-cambio", null);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"No se pudo notificar al panel visual (Blazor): {ex.Message}");
+                    }
+                });
 
                 return Results.Ok(new { status = "success", id, nuevoEstado });
             }
@@ -315,6 +343,22 @@ public partial class Program
             {
                 sesionAbierta.FinSesion = DateTime.Now;
                 await db.SaveChangesAsync();
+
+                // 🚀 --- WEBHOOK: NOTIFICAR CIERRE DE SESIÓN ---
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        // Avisamos a Blazor para que cambie el badge a "DESCONECTADO"
+                        await clientWeb.PostAsync("http://localhost:5194/api/notificar-cambio", null);
+                        Log.Information($"📢 Webhook: Notificado cierre de sesión de {user.Nombre}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"No se pudo notificar el fin de turno: {ex.Message}");
+                    }
+                });
+
                 Log.Information($"🚪 SESIÓN CERRADA: {user.Nombre} a las {sesionAbierta.FinSesion}");
                 return Results.Ok(new { mensaje = "Sesión cerrada correctamente" });
             }
@@ -324,39 +368,40 @@ public partial class Program
                 return Results.NotFound("No hay sesión abierta.");
             }
         });
+
         // --- MOTOR TELEGRAM INTERACTIVO (Versión 22.x) ---
         var token = "8572448307:AAEpWviIJ0qqd1YPBXysRjl2SpsXmUprVIw";
-        var botClient = new TelegramBotClient(token);
-        var comandos = new TelegramComandos(token);
+            var botClient = new TelegramBotClient(token);
+            var comandos = new TelegramComandos(token);
 
-        botClient.StartReceiving(
-            updateHandler: async (client, update, tokenCancel) =>
-            {
-                // Verificamos que sea un mensaje de texto
-                if (update.Message?.Text is not { } messageText) return;
+            botClient.StartReceiving(
+                updateHandler: async (client, update, tokenCancel) =>
+                {
+                    // Verificamos que sea un mensaje de texto
+                    if (update.Message?.Text is not { } messageText) return;
 
-                // 🔒 SEGURIDAD: Solo responde a tu ChatId
-                if (update.Message.Chat.Id != 5688537233) return;
+                    // 🔒 SEGURIDAD: Solo responde a tu ChatId
+                    if (update.Message.Chat.Id != 5688537233) return;
 
-                // Generamos la respuesta con tu clase TelegramComando
-                var respuesta = comandos.ResponderComando(messageText, OperarioActual, PiezasTerminadasHoy, PiezasRechazadasHoy);
+                    // Generamos la respuesta con tu clase TelegramComando
+                    var respuesta = comandos.ResponderComando(messageText, OperarioActual, PiezasTerminadasHoy, PiezasRechazadasHoy);
 
-                // FUNCIÓN MODERNA: En la v22 se usa SendMessage
-                await client.SendMessage(
-                    chatId: update.Message.Chat.Id,
-                    text: respuesta,
-                    parseMode: Telegram.Bot.Types.Enums.ParseMode.Html,
-                    cancellationToken: tokenCancel // Es buena práctica pasar el token de cancelación
-                );
-            },
-            errorHandler: async (client, ex, tokenCancel) =>
-            {
-                Log.Error($"❌ Error en receptor Telegram: {ex.Message}");
-            }
-        );
-        // --- FIN MOTOR TELEGRAM ---
+                    // FUNCIÓN MODERNA: En la v22 se usa SendMessage
+                    await client.SendMessage(
+                        chatId: update.Message.Chat.Id,
+                        text: respuesta,
+                        parseMode: Telegram.Bot.Types.Enums.ParseMode.Html,
+                        cancellationToken: tokenCancel // Es buena práctica pasar el token de cancelación
+                    );
+                },
+                errorHandler: async (client, ex, tokenCancel) =>
+                {
+                    Log.Error($"❌ Error en receptor Telegram: {ex.Message}");
+                }
+            );
+            // --- FIN MOTOR TELEGRAM ---
 
-        try { app.Run(); }
-        finally { Log.CloseAndFlush(); }
-    }
+            try { app.Run(); }
+            finally { Log.CloseAndFlush(); }
+        }
 }
